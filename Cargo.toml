@@ -1,6 +1,6 @@
 [package]
 name = "rivals-st-editor"
-version = "1.2.0"   
+version = "1.3.0"   
 description = "A simple yet powerful desktop editor for batch editing StringTable assets in Marvel Rivals' mod files."
 authors = ["Saturn"]
 repository = "https://github.com/Saturn/Rivals-ST-Editor"

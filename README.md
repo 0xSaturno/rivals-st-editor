@@ -24,6 +24,7 @@ A simple yet powerful desktop editor for batch editing StringTable assets in Mar
 * **Automated Uasset Processing**: Includes UAssetTool to directly convert `.uasset` files for the editor.
 * **File Collision Detection**: Smart merge dialog when dropping a file that's already loaded, showing diff stats with options to replace or merge changes.
 * **CLI Support**: Full command-line interface for batch processing, project creation, and mod packaging without opening the GUI. See [CLI_USAGE.md](CLI_USAGE.md) for details.
+* **Mod → Project (CLI)**: `mod_to_project` unpacks existing IoStore mods, detects their StringTable assets and turns each mod back into an editable `.rstp` project.
 * **Extract ST Assets from Game**: One-click extraction of vanilla StringTable assets from game paks.
 * **Configurable Settings**:
   * USMAP path, locres language selection, and backup toggle.

@@ -110,6 +110,14 @@ pub struct CliArgs {
     pub base_asset_path: Option<String>,
     pub usmap_override: Option<String>,
     pub auto_extract: bool,
+    /// Override the game Paks directory from settings (mod_to_project)
+    pub paks_override: Option<String>,
+    /// Where extracted mod assets are written (mod_to_project)
+    pub extract_dir: Option<String>,
+    /// Combine every mod into a single .rstp instead of one per mod
+    pub merge: bool,
+    /// mod_to_project: keep every line instead of only lines that differ from vanilla
+    pub full: bool,
 }
 
 impl CliArgs {
@@ -124,6 +132,10 @@ impl CliArgs {
         let mut base_asset_path = None;
         let mut usmap_override = None;
         let mut auto_extract = false;
+        let mut paks_override = None;
+        let mut extract_dir = None;
+        let mut merge = false;
+        let mut full = false;
 
         let mut i = 2;
         while i < args.len() {
@@ -160,6 +172,28 @@ impl CliArgs {
                     auto_extract = true;
                     i += 1;
                 }
+                "-p" | "--paks" => {
+                    i += 1;
+                    if i < args.len() {
+                        paks_override = Some(args[i].clone());
+                        i += 1;
+                    }
+                }
+                "--extract-dir" => {
+                    i += 1;
+                    if i < args.len() {
+                        extract_dir = Some(args[i].clone());
+                        i += 1;
+                    }
+                }
+                "--merge" => {
+                    merge = true;
+                    i += 1;
+                }
+                "--full" => {
+                    full = true;
+                    i += 1;
+                }
                 _ => {
                     // Could be a positional argument
                     i += 1;
@@ -177,6 +211,10 @@ impl CliArgs {
             base_asset_path,
             usmap_override,
             auto_extract,
+            paks_override,
+            extract_dir,
+            merge,
+            full,
         })
     }
 }
@@ -288,13 +326,19 @@ fn convert_uasset_to_json(
     // Copy uasset (and .uexp if present) to temp dir so UAssetTool never writes
     // next to the original files (which could overwrite user's JSON files)
     let temp_uasset = temp_dir.join(uasset_path.file_name().unwrap_or_default());
-    fs::copy(uasset_path, &temp_uasset)
-        .map_err(|e| format!("Failed to copy uasset to temp dir: {}", e))?;
-    let uexp_path = uasset_path.with_extension("uexp");
-    if uexp_path.exists() {
-        let temp_uexp = temp_dir.join(uexp_path.file_name().unwrap_or_default());
-        fs::copy(&uexp_path, &temp_uexp)
-            .map_err(|e| format!("Failed to copy uexp to temp dir: {}", e))?;
+    // Assets extracted from the game paks already live in the temp dir; copying
+    // a file onto itself fails on Windows, so only copy from elsewhere
+    let already_in_temp = fs::canonicalize(uasset_path).ok() == fs::canonicalize(&temp_uasset).ok()
+        && temp_uasset.exists();
+    if !already_in_temp {
+        fs::copy(uasset_path, &temp_uasset)
+            .map_err(|e| format!("Failed to copy uasset to temp dir: {}", e))?;
+        let uexp_path = uasset_path.with_extension("uexp");
+        if uexp_path.exists() {
+            let temp_uexp = temp_dir.join(uexp_path.file_name().unwrap_or_default());
+            fs::copy(&uexp_path, &temp_uexp)
+                .map_err(|e| format!("Failed to copy uexp to temp dir: {}", e))?;
+        }
     }
 
     let request = serde_json::json!({
@@ -575,6 +619,132 @@ fn create_mod_iostore(output_base: &PathBuf, uasset_paths: &[PathBuf]) -> Result
     }
 }
 
+/// Extract every package of the given mod containers to legacy .uasset/.uexp
+/// using UAssetTool's `extract_iostore_legacy`.
+///
+/// The game Paks directory is always loaded so cross-package imports resolve;
+/// `--mod` makes UAssetTool extract only the packages the mods themselves
+/// contain. Passing several containers at once reuses one load of the game
+/// containers, but merges their assets into a single output tree.
+fn extract_mods_to_legacy(
+    paks_dir: &str,
+    mod_containers: &[PathBuf],
+    output_dir: &PathBuf,
+) -> Result<(), String> {
+    let tool_path = get_uasset_tool_path();
+    if !tool_path.exists() {
+        return Err(format!("UAssetTool not found at: {:?}", tool_path));
+    }
+
+    // Start from a clean directory so stale assets never leak into detection
+    if output_dir.exists() {
+        fs::remove_dir_all(output_dir)
+            .map_err(|e| format!("Failed to clear extraction dir {:?}: {}", output_dir, e))?;
+    }
+    fs::create_dir_all(output_dir)
+        .map_err(|e| format!("Failed to create extraction dir {:?}: {}", output_dir, e))?;
+
+    let mut cmd = Command::new(&tool_path);
+    cmd.arg("extract_iostore_legacy")
+        .arg(paks_dir)
+        .arg(output_dir.to_string_lossy().to_string())
+        .arg("--mod");
+    for container in mod_containers {
+        cmd.arg(container.to_string_lossy().to_string());
+    }
+
+    let output = cmd
+        .output()
+        .map_err(|e| format!("Failed to run UAssetTool: {}", e))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    if !output.status.success() {
+        return Err(format!(
+            "extract_iostore_legacy failed for {} mod container(s):\n{}\n{}",
+            mod_containers.len(),
+            stdout,
+            stderr
+        ));
+    }
+
+    // Surface the tool's own summary line ("Extraction complete: X converted, ...")
+    if let Some(summary) = stdout
+        .lines()
+        .rev()
+        .find(|l| l.starts_with("Extraction complete"))
+    {
+        println!("{}  {}", "[CLI]".cyan(), summary.trim());
+    }
+
+    Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+struct DetectedAsset {
+    path: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct DetectedTypeGroup {
+    asset_type: String,
+    files: Vec<DetectedAsset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BatchDetectResult {
+    by_type: Vec<DetectedTypeGroup>,
+}
+
+/// Detect the UE class of every .uasset under `dir` using UAssetTool's
+/// `batch_detect`, and return the paths whose class is `StringTable`.
+fn detect_string_table_assets(
+    dir: &PathBuf,
+    usmap_path: &Option<String>,
+) -> Result<Vec<PathBuf>, String> {
+    let tool_path = get_uasset_tool_path();
+    if !tool_path.exists() {
+        return Err(format!("UAssetTool not found at: {:?}", tool_path));
+    }
+
+    let mut cmd = Command::new(&tool_path);
+    cmd.arg("batch_detect").arg(dir.to_string_lossy().to_string());
+    if let Some(usmap) = usmap_path {
+        cmd.arg(usmap);
+    }
+
+    let output = cmd
+        .output()
+        .map_err(|e| format!("Failed to run UAssetTool: {}", e))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    if !output.status.success() {
+        return Err(format!("batch_detect failed:\n{}\n{}", stdout, stderr));
+    }
+
+    // batch_detect prints progress on stderr and the JSON report on stdout
+    let json_start = stdout
+        .find('{')
+        .ok_or_else(|| format!("batch_detect produced no JSON output:\n{}", stderr))?;
+
+    let result: BatchDetectResult = serde_json::from_str(&stdout[json_start..])
+        .map_err(|e| format!("Failed to parse batch_detect output: {}", e))?;
+
+    let mut assets: Vec<PathBuf> = result
+        .by_type
+        .iter()
+        .filter(|group| group.asset_type.eq_ignore_ascii_case("StringTable"))
+        .flat_map(|group| group.files.iter())
+        .map(|f| PathBuf::from(&f.path))
+        .collect();
+
+    assets.sort();
+    Ok(assets)
+}
+
 // ============================================================================
 // STRINGTABLE PARSING
 // ============================================================================
@@ -614,11 +784,12 @@ impl UAssetExport {
 struct StringTableData {
     #[serde(rename = "TableNamespace")]
     table_namespace: Option<String>,
+    /// Values may be null in game assets, so they are read as Option
     #[serde(rename = "KeysToMetaData")]
-    keys_to_metadata: Option<std::collections::HashMap<String, String>>,
+    keys_to_metadata: Option<std::collections::HashMap<String, Option<String>>>,
     /// Alternative format: Value: [ [Key, Val], ... ]
     #[serde(rename = "Value")]
-    value_list: Option<Vec<Vec<String>>>,
+    value_list: Option<Vec<Vec<Option<String>>>>,
 }
 
 /// Extract StringTable entries from JSON
@@ -646,7 +817,7 @@ fn extract_string_table_entries(json_path: &PathBuf) -> Result<(String, Vec<Rstp
                     for (k, v) in keys {
                         entries.push(RstpEntry {
                             key: k.clone(),
-                            value: v.clone(),
+                            value: v.clone().unwrap_or_default(),
                         });
                     }
                 }
@@ -655,8 +826,8 @@ fn extract_string_table_entries(json_path: &PathBuf) -> Result<(String, Vec<Rstp
                     for pair in list {
                         if pair.len() >= 2 {
                             entries.push(RstpEntry {
-                                key: pair[0].clone(),
-                                value: pair[1].clone(),
+                                key: pair[0].clone().unwrap_or_default(),
+                                value: pair[1].clone().unwrap_or_default(),
                             });
                         }
                     }
@@ -805,6 +976,86 @@ fn infer_game_path(uasset_path: &PathBuf) -> Option<String> {
         .map(|s| format!("Marvel/Content/StringTables/{}", s))
 }
 
+/// Game path of an extracted asset, taken from its location under the
+/// extraction root (extract_iostore_legacy mirrors the package path on disk,
+/// e.g. "<root>/Marvel/Data/StringTable/ST_Foo.uasset").
+fn game_path_from_extract_root(extract_root: &PathBuf, asset_path: &PathBuf) -> Option<String> {
+    let relative = asset_path.strip_prefix(extract_root).ok()?;
+    let game_path = relative.to_string_lossy().replace('\\', "/");
+    let game_path = game_path.trim_end_matches(".uasset").to_string();
+    if game_path.is_empty() {
+        None
+    } else {
+        Some(game_path)
+    }
+}
+
+/// Collect the .utoc containers referenced by a user-supplied mod path
+fn resolve_mod_containers(input: &str) -> Result<Vec<PathBuf>, String> {
+    let path = PathBuf::from(input);
+
+    if !path.exists() {
+        return Err(format!("Mod path not found: {}", input));
+    }
+
+    if path.is_dir() {
+        let pattern = format!("{}/**/*.utoc", path.to_string_lossy().replace('\\', "/"));
+        let mut containers: Vec<PathBuf> = glob(&pattern)
+            .map_err(|e| format!("Invalid mod directory pattern: {}", e))?
+            .filter_map(|entry| entry.ok())
+            .collect();
+        containers.sort();
+
+        if containers.is_empty() {
+            return Err(format!("No .utoc mod containers found in: {}", input));
+        }
+        return Ok(containers);
+    }
+
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+
+    match ext.as_str() {
+        "utoc" => Ok(vec![path]),
+        "pak" | "ucas" => {
+            let utoc = path.with_extension("utoc");
+            if utoc.exists() {
+                Ok(vec![utoc])
+            } else {
+                Err(format!(
+                    "No .utoc found next to {}. Only IoStore mods (.utoc/.ucas/.pak) can be extracted.",
+                    path.display()
+                ))
+            }
+        }
+        _ => Err(format!(
+            "Not a mod container: {} (expected a .utoc file or a folder containing .utoc files)",
+            path.display()
+        )),
+    }
+}
+
+/// Readable mod name: file stem without the "_9999999_P" load-priority suffix
+fn mod_display_name(container: &PathBuf) -> String {
+    let stem = container
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("mod");
+
+    if let Some(base) = stem.strip_suffix("_P") {
+        if let Some((name, digits)) = base.rsplit_once('_') {
+            if !name.is_empty() && !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+                return name.to_string();
+            }
+        }
+    }
+
+    stem.to_string()
+}
+
 // ============================================================================
 // CLI COMMANDS
 // ============================================================================
@@ -913,6 +1164,391 @@ pub fn cmd_make_project(args: &CliArgs, settings: &AppSettings) -> Result<(), St
     Ok(())
 }
 
+/// Turn a set of extracted StringTable assets into a project.
+///
+/// When `vanilla_paks` is given, each table is compared with the current game
+/// version of the same asset and only the lines the mod adds or changes are
+/// kept. That way the project can be re-applied on top of a newer game build
+/// without reverting lines the update touched. Tables identical to vanilla are
+/// left out. If the vanilla asset can't be extracted (e.g. the mod adds a brand
+/// new table), every line is kept.
+fn build_project_from_assets(
+    st_assets: &[PathBuf],
+    extract_dir: &PathBuf,
+    usmap_path: &Option<String>,
+    vanilla_paks: Option<&str>,
+) -> Result<RstpProject, String> {
+    let mut project = RstpProject {
+        version: 2,
+        source_paths: Vec::new(),
+        files: Vec::new(),
+    };
+
+    for asset_path in st_assets {
+        let file_name = asset_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("unknown.uasset")
+            .to_string();
+
+        println!("{}   {}", "[CLI]".cyan(), file_name.bright_white());
+
+        let json_path = convert_uasset_to_json(asset_path, usmap_path)?;
+        let (namespace, mut entries) = extract_string_table_entries(&json_path)?;
+
+        println!(
+            "{}     {} entries in namespace '{}'",
+            "[CLI]".cyan(),
+            entries.len().to_string().green(),
+            namespace.bright_white()
+        );
+
+        let game_path = game_path_from_extract_root(extract_dir, asset_path)
+            .or_else(|| infer_game_path(asset_path))
+            .unwrap_or_else(|| file_name.clone());
+
+        if let Some(paks_dir) = vanilla_paks {
+            let vanilla = extract_asset_from_paks(&game_path, paks_dir, usmap_path)
+                .and_then(|p| convert_uasset_to_json(&p, usmap_path))
+                .and_then(|j| extract_string_table_entries(&j));
+
+            match vanilla {
+                Ok((_, vanilla_entries)) => {
+                    let vanilla_map: std::collections::HashMap<String, String> = vanilla_entries
+                        .into_iter()
+                        .map(|e| (e.key, e.value))
+                        .collect();
+                    let total = entries.len();
+                    entries.retain(|e| vanilla_map.get(&e.key) != Some(&e.value));
+                    let added = entries
+                        .iter()
+                        .filter(|e| !vanilla_map.contains_key(&e.key))
+                        .count();
+                    println!(
+                        "{}     {} differ from current vanilla ({} changed, {} new), {} identical dropped",
+                        "[CLI]".cyan(),
+                        entries.len().to_string().green(),
+                        entries.len() - added,
+                        added,
+                        total - entries.len()
+                    );
+                    if entries.is_empty() {
+                        println!(
+                            "{}     {}",
+                            "[CLI]".cyan(),
+                            "Identical to vanilla, leaving this table out.".yellow()
+                        );
+                        continue;
+                    }
+                }
+                Err(e) => {
+                    println!(
+                        "{}     {} {}",
+                        "[CLI]".cyan(),
+                        "Could not read vanilla version, keeping every line:".yellow(),
+                        e
+                    );
+                }
+            }
+        }
+
+        project.source_paths.push(SourceAsset {
+            file_name: file_name.clone(),
+            game_path,
+            local_path: Some(asset_path.to_string_lossy().to_string()),
+        });
+
+        project.files.push(RstpFile {
+            file_name,
+            table_namespace: namespace,
+            entries,
+        });
+    }
+
+    Ok(project)
+}
+
+/// mod_to_project: Extract mod paks, find their StringTable assets and turn
+/// each mod into a .rstp project
+pub fn cmd_mod_to_project(args: &CliArgs, settings: &AppSettings) -> Result<(), String> {
+    if args.input_paths.is_empty() {
+        return Err(
+            "No mod specified. Use -i <mod.utoc | mods_folder> [more...]".to_string(),
+        );
+    }
+
+    let paks_dir = args
+        .paks_override
+        .clone()
+        .or_else(|| settings.rivals_pak_path.clone())
+        .ok_or("Rivals Paks path not configured. Use --paks <Paks dir> or set it in settings.json")?;
+
+    if !PathBuf::from(&paks_dir).is_dir() {
+        return Err(format!("Rivals Paks path is not a directory: {}", paks_dir));
+    }
+
+    let usmap_path = args.usmap_override.clone().or(settings.usmap_path.clone());
+
+    // Gather every mod container behind the given inputs
+    let mut containers: Vec<PathBuf> = Vec::new();
+    for input in &args.input_paths {
+        for container in resolve_mod_containers(input)? {
+            if !containers.contains(&container) {
+                containers.push(container);
+            }
+        }
+    }
+
+    println!(
+        "{} Found {} mod container(s) to process",
+        "[CLI]".cyan(),
+        containers.len().to_string().green()
+    );
+
+    // Where extracted assets land: --extract-dir or the app temp dir
+    let extract_root = args
+        .extract_dir
+        .as_ref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| get_temp_dir().join("mod_extract"));
+
+    // Output target: a single .rstp path, or a directory holding one per mod
+    let single_file_target = args.output_path.as_ref().map(PathBuf::from).filter(|p| {
+        p.extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("rstp"))
+            .unwrap_or(false)
+    });
+
+    let output_dir = match (&args.output_path, &single_file_target) {
+        (_, Some(file)) => file
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(".")),
+        (Some(out), None) => PathBuf::from(out),
+        (None, None) => PathBuf::from("."),
+    };
+
+    if !output_dir.exists() {
+        fs::create_dir_all(&output_dir)
+            .map_err(|e| format!("Failed to create output directory: {}", e))?;
+    }
+
+    // Unless --full is given, compare against current vanilla and keep only
+    // the lines each mod actually changes
+    let vanilla_paks: Option<&str> = if args.full { None } else { Some(paks_dir.as_str()) };
+
+    // --merge: one extraction pass for every mod, then a single project.
+    // Loading the game containers is the slow part, so this is much faster
+    // than going mod by mod when many mods are involved.
+    if args.merge {
+        let merged_extract_dir = extract_root.join("merged");
+        println!(
+            "{} Extracting {} mod(s) to {}...",
+            "[CLI]".cyan(),
+            containers.len().to_string().green(),
+            merged_extract_dir.to_string_lossy().bright_white()
+        );
+        extract_mods_to_legacy(&paks_dir, &containers, &merged_extract_dir)?;
+
+        println!("{} Detecting asset classes...", "[CLI]".cyan());
+        let st_assets = detect_string_table_assets(&merged_extract_dir, &usmap_path)?;
+
+        if st_assets.is_empty() {
+            return Err("No StringTable assets found in any of the given mods".to_string());
+        }
+
+        println!(
+            "{} Found {} StringTable asset(s)",
+            "[CLI]".cyan(),
+            st_assets.len().to_string().green()
+        );
+
+        let merged = build_project_from_assets(
+            &st_assets,
+            &merged_extract_dir,
+            &usmap_path,
+            vanilla_paks,
+        )?;
+        if merged.files.is_empty() {
+            return Err("Every StringTable in the given mods is identical to current vanilla".to_string());
+        }
+        let merged_path = single_file_target.unwrap_or_else(|| output_dir.join("mods_merged.rstp"));
+
+        let project_json = serde_json::to_string_pretty(&merged)
+            .map_err(|e| format!("Failed to serialize project: {}", e))?;
+        fs::write(&merged_path, project_json)
+            .map_err(|e| format!("Failed to write project file: {}", e))?;
+
+        println!();
+        println!(
+            "{} Merged project saved to: {}",
+            "[CLI]".cyan(),
+            merged_path.to_string_lossy().green()
+        );
+        println!(
+            "{}  {} file(s), {} total entries",
+            "[CLI]".cyan(),
+            merged.files.len().to_string().green(),
+            merged
+                .files
+                .iter()
+                .map(|f| f.entries.len())
+                .sum::<usize>()
+                .to_string()
+                .green()
+        );
+        println!(
+            "{}  Extracted assets kept in: {}",
+            "[CLI]".cyan(),
+            merged_extract_dir.to_string_lossy().bright_white()
+        );
+        return Ok(());
+    }
+
+    let mut written_projects: Vec<PathBuf> = Vec::new();
+    let mut mods_without_tables: Vec<String> = Vec::new();
+    let mut failed_mods: Vec<String> = Vec::new();
+    let mut used_names: Vec<String> = Vec::new();
+
+    for (idx, container) in containers.iter().enumerate() {
+        // Mods in different folders can share a file name - keep them apart so
+        // they never overwrite each other's extraction or project file
+        let base_name = mod_display_name(container);
+        let mut mod_name = base_name.clone();
+        let mut suffix = 2;
+        while used_names.contains(&mod_name) {
+            mod_name = format!("{}_{}", base_name, suffix);
+            suffix += 1;
+        }
+        used_names.push(mod_name.clone());
+
+        println!();
+        println!(
+            "{} [{}/{}] {}",
+            "[CLI]".cyan(),
+            (idx + 1).to_string().bright_white(),
+            containers.len().to_string().bright_white(),
+            mod_name.bright_white().bold()
+        );
+
+        // 1) Extract the mod's packages to legacy uasset/uexp
+        let mod_extract_dir = extract_root.join(&mod_name);
+        println!(
+            "{}  Extracting mod to {}...",
+            "[CLI]".cyan(),
+            mod_extract_dir.to_string_lossy().bright_white()
+        );
+
+        // A failure in one mod must not abort the rest of a folder run, so
+        // the per-mod work is collected into a Result and reported afterwards
+        let outcome: Result<Option<PathBuf>, String> = (|| {
+            extract_mods_to_legacy(&paks_dir, std::slice::from_ref(container), &mod_extract_dir)?;
+
+            // 2) Ask UAssetTool which of the extracted assets are StringTables
+            println!("{}  Detecting asset classes...", "[CLI]".cyan());
+            let st_assets = detect_string_table_assets(&mod_extract_dir, &usmap_path)?;
+
+            if st_assets.is_empty() {
+                println!(
+                    "{}  {}",
+                    "[CLI]".cyan(),
+                    "No StringTable assets in this mod, skipping.".yellow()
+                );
+                return Ok(None);
+            }
+
+            println!(
+                "{}  Found {} StringTable asset(s)",
+                "[CLI]".cyan(),
+                st_assets.len().to_string().green()
+            );
+
+            // 3) Build the project from the StringTable assets
+            let project =
+                build_project_from_assets(&st_assets, &mod_extract_dir, &usmap_path, vanilla_paks)?;
+
+            if project.files.is_empty() {
+                println!(
+                    "{}  {}",
+                    "[CLI]".cyan(),
+                    "Mod matches current vanilla exactly, skipping.".yellow()
+                );
+                return Ok(None);
+            }
+
+            // One .rstp per mod (or the exact -o path when there is only one mod)
+            let project_path = match (&single_file_target, containers.len()) {
+                (Some(file), 1) => file.clone(),
+                _ => output_dir.join(format!("{}.rstp", mod_name)),
+            };
+
+            let project_json = serde_json::to_string_pretty(&project)
+                .map_err(|e| format!("Failed to serialize project: {}", e))?;
+            fs::write(&project_path, project_json)
+                .map_err(|e| format!("Failed to write project file: {}", e))?;
+
+            Ok(Some(project_path))
+        })();
+
+        match outcome {
+            Ok(Some(project_path)) => {
+                println!(
+                    "{}  Project saved to: {}",
+                    "[CLI]".cyan(),
+                    project_path.to_string_lossy().green()
+                );
+                written_projects.push(project_path);
+            }
+            Ok(None) => mods_without_tables.push(mod_name),
+            Err(e) => {
+                eprintln!("{}  {} {}", "[CLI]".cyan(), "[ERROR]".red(), e);
+                failed_mods.push(mod_name);
+            }
+        }
+    }
+
+    if written_projects.is_empty() {
+        if !failed_mods.is_empty() {
+            return Err(format!(
+                "No projects created. Failed mods: {}",
+                failed_mods.join(", ")
+            ));
+        }
+        return Err("No modified StringTable assets found in any of the given mods".to_string());
+    }
+
+    println!();
+    println!(
+        "{} Created {} project file(s) in {}",
+        "[CLI]".cyan(),
+        written_projects.len().to_string().green(),
+        output_dir.to_string_lossy().bright_white()
+    );
+    if !mods_without_tables.is_empty() {
+        println!(
+            "{}  Skipped (no modified StringTables): {}",
+            "[CLI]".cyan(),
+            mods_without_tables.join(", ").yellow()
+        );
+    }
+    if !failed_mods.is_empty() {
+        println!(
+            "{}  Failed (see errors above): {}",
+            "[CLI]".cyan(),
+            failed_mods.join(", ").red()
+        );
+    }
+    println!(
+        "{}  Extracted assets kept in: {}",
+        "[CLI]".cyan(),
+        extract_root.to_string_lossy().bright_white()
+    );
+
+    Ok(())
+}
+
 /// apply_project: Apply .rstp to create modded uasset files
 pub fn cmd_apply_project(args: &CliArgs, settings: &AppSettings) -> Result<Vec<PathBuf>, String> {
     if args.input_paths.is_empty() {
@@ -969,55 +1605,35 @@ pub fn cmd_apply_project(args: &CliArgs, settings: &AppSettings) -> Result<Vec<P
                 return Err(format!("Base asset not found: {:?}", path));
             }
             path
+        } else if args.auto_extract && project.version >= 2 && idx < project.source_paths.len() {
+            // --auto-extract always builds on the current game asset, even when
+            // the project has a local_path. The local copy may be an old mod or
+            // an outdated vanilla asset, and building on it would drop lines a
+            // game update added or changed.
+            println!("{}  Using auto-extract (current game asset)...", "[CLI]".cyan());
+            let game_path = &project.source_paths[idx].game_path;
+            let paks_dir = settings.rivals_pak_path.as_ref().ok_or(
+                "Rivals Paks path not configured. Run GUI to set it or use -b <base.uasset>",
+            )?;
+            extract_asset_from_paks(game_path, paks_dir, &usmap_path)?
         } else if project.version >= 2 && idx < project.source_paths.len() {
-            // Try to use local_path from project
+            // Use local_path from project
             if let Some(ref local) = project.source_paths[idx].local_path {
                 let path = PathBuf::from(local);
                 if path.exists() {
                     path
-                } else if args.auto_extract {
-                    // Auto-extract from game paks
-                    println!(
-                        "{}  {}",
-                        "[CLI]".cyan(),
-                        "Base asset not found locally, attempting auto-extract...".yellow()
-                    );
-                    let game_path = &project.source_paths[idx].game_path;
-                    let paks_dir = settings.rivals_pak_path.as_ref()
-                        .ok_or("Rivals Paks path not configured. Run GUI to set it or use -b <base.uasset>")?;
-                    extract_asset_from_paks(game_path, paks_dir, &usmap_path)?
                 } else {
                     return Err(format!(
                         "Base asset not found: {:?}\nUse -b <base.uasset> or --auto-extract to extract from game paks",
                         path
                     ));
                 }
-            } else if args.auto_extract && project.version >= 2 {
-                // No local path, but we have game path - extract it
-                println!(
-                    "{}  {}",
-                    "[CLI]".cyan(),
-                    "No local path in project, attempting auto-extract...".yellow()
-                );
-                let game_path = &project.source_paths[idx].game_path;
-                let paks_dir = settings.rivals_pak_path.as_ref().ok_or(
-                    "Rivals Paks path not configured. Run GUI to set it or use -b <base.uasset>",
-                )?;
-                extract_asset_from_paks(game_path, paks_dir, &usmap_path)?
             } else {
                 return Err(format!(
                     "No base asset path for '{}'. Use -b <base.uasset> or --auto-extract",
                     file.file_name
                 ));
             }
-        } else if args.auto_extract && project.version >= 2 && idx < project.source_paths.len() {
-            // Auto-extract using game path from project
-            println!("{}  Using auto-extract...", "[CLI]".cyan());
-            let game_path = &project.source_paths[idx].game_path;
-            let paks_dir = settings.rivals_pak_path.as_ref().ok_or(
-                "Rivals Paks path not configured. Run GUI to set it or use -b <base.uasset>",
-            )?;
-            extract_asset_from_paks(game_path, paks_dir, &usmap_path)?
         } else {
             if args.auto_extract && project.version < 2 {
                 return Err(format!(
@@ -1186,17 +1802,27 @@ pub fn print_help() {
     println!();
     println!("Commands:");
     println!("  make_project      Create .rstp project from uasset/json files");
+    println!("  mod_to_project    Extract mod paks and create .rstp project(s) from their");
+    println!("                    StringTable assets (alias: extract_mod)");
     println!("  apply_project     Apply .rstp project to create modded uasset files");
     println!("  apply_project_pak Apply .rstp project and create IoStore pak");
     println!("  help              Show this help message");
     println!();
     println!("Options:");
     println!("  -i, --input <files...>   Input file(s) or glob patterns (e.g., folder/*.json)");
-    println!("  -o, --output <path>      Output path");
+    println!("                           For mod_to_project: .utoc mods or folders of mods");
+    println!("  -o, --output <path>      Output path (.rstp file, or directory for");
+    println!("                           mod_to_project when processing several mods)");
     println!("  -b, --base <uasset>      Base vanilla uasset path (for apply commands)");
     println!("  -a, --auto-extract       Auto-extract base assets from game paks (requires");
     println!("                           Rivals Paks path configured in settings.json)");
     println!("  -m, --usmap <path>       Override usmap path (else uses settings.json)");
+    println!("  -p, --paks <dir>         Override game Paks directory (mod_to_project)");
+    println!("      --extract-dir <dir>  Where extracted mod assets go (mod_to_project,");
+    println!("                           default: app temp folder)");
+    println!("      --merge              Combine all mods into one .rstp (mod_to_project)");
+    println!("      --full               Keep every line, not only lines that differ from");
+    println!("                           current vanilla (mod_to_project)");
     println!();
     println!("Examples:");
     println!();
@@ -1208,6 +1834,12 @@ pub fn print_help() {
     println!();
     println!("  Create a project from all JSON files in a folder:");
     println!("    rivals-st-editor.exe make_project -i \"folder/*.json\" -o mymod.rstp");
+    println!();
+    println!("  Turn an installed mod into an editable project:");
+    println!("    rivals-st-editor.exe mod_to_project -i \"C:/Game/Paks/~mods/MyMod_9999999_P.utoc\" -o mymod.rstp");
+    println!();
+    println!("  Turn every mod in a folder into its own project:");
+    println!("    rivals-st-editor.exe mod_to_project -i \"C:/Game/Paks/~mods\" -o ./projects/");
     println!();
     println!("  Apply a project (with manual base asset):");
     println!("    rivals-st-editor.exe apply_project -i mymod.rstp -b ST_CharacterMeta.uasset -o ./output/");
@@ -1245,6 +1877,7 @@ pub fn run_cli(args: Vec<String>) -> i32 {
     // Run command
     let result = match cli_args.command.as_str() {
         "make_project" => cmd_make_project(&cli_args, &settings),
+        "mod_to_project" | "extract_mod" => cmd_mod_to_project(&cli_args, &settings),
         "apply_project" => cmd_apply_project(&cli_args, &settings).map(|_| ()),
         "apply_project_pak" => cmd_apply_project_pak(&cli_args, &settings),
         "help" | "--help" | "-h" => {

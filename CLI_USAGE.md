@@ -49,7 +49,63 @@ rivals-st-editor.exe make_project -i ST_CharacterMeta.uasset -o mymod.rstp -m "C
 
 ---
 
-### 2. `apply_project`
+### 2. `mod_to_project`
+
+Turn existing IoStore mods back into editable `.rstp` projects. The command extracts each mod's packages with UAssetTool's `extract_iostore_legacy`, asks UAssetTool's batch class detection which of the extracted assets are `StringTable`s, and builds a project from those.
+
+**Alias:** `extract_mod`
+
+**Syntax:**
+```bash
+rivals-st-editor.exe mod_to_project -i <mod.utoc | mods_folder...> [options]
+```
+
+**Options:**
+- `-i, --input <paths...>` - One or more `.utoc` mod files, or folders containing mods (searched recursively). `.pak`/`.ucas` paths resolve to the matching `.utoc`.
+- `-o, --output <path>` - Output `.rstp` file (single mod) or output directory (default: current directory)
+- `-p, --paks <dir>` - (Optional) Override the game Paks directory from settings
+- `--extract-dir <dir>` - (Optional) Where extracted mod assets are written (default: `%APPDATA%\rivals-st-editor\temp\mod_extract`)
+- `--merge` - Combine every mod into a single `.rstp` instead of one project per mod
+- `--full` - Keep every line of each table instead of only the lines that differ from current vanilla
+- `-m, --usmap <path>` - (Optional) Override usmap path from settings
+
+**Examples:**
+```bash
+# Single mod -> single project
+rivals-st-editor.exe mod_to_project -i "C:\Game\Paks\~mods\MyMod_9999999_P.utoc" -o mymod.rstp
+
+# Every mod in a folder (recursive) -> one project per mod
+rivals-st-editor.exe mod_to_project -i "C:\Game\Paks\~mods" -o ./projects/
+
+# Several mods combined into one project
+rivals-st-editor.exe mod_to_project -i "C:\Game\Paks\~mods" --merge -o modpack.rstp
+
+# Keep the extracted assets somewhere you can inspect them
+rivals-st-editor.exe mod_to_project -i mymod.utoc -o mymod.rstp --extract-dir ./extracted/
+```
+
+**How it works:**
+1. Resolves each input to the `.utoc` containers behind it
+2. Runs `extract_iostore_legacy <paks_dir> <extract_dir> --mod <mod.utoc>` — the game Paks are loaded so imports resolve, while only the mod's own packages are extracted
+3. Runs `batch_detect <extract_dir> <usmap>` and keeps the assets whose class is `StringTable`
+4. Converts each StringTable asset to JSON and reads its namespace and entries
+5. Extracts the current vanilla version of each table and keeps only the lines the mod adds or changes (skipped with `--full`)
+6. Writes a version 2 `.rstp` per mod (or one merged project with `--merge`)
+
+**Requirements:**
+- `rivals_pak_path` configured in settings, or `--paks <dir>` — the game containers are needed to resolve the mod's imports and to read the vanilla tables
+- `usmap_path` configured in settings, or `-m <path>` — needed to read the assets
+
+**Notes:**
+- Only lines that differ from current vanilla are kept, so the project can be re-applied on a newer game build with `apply_project_pak --auto-extract` without dropping lines the update added. Tables identical to vanilla are left out. If a table has no vanilla counterpart (the mod adds a new one), every line is kept.
+- The extracted mod assets are kept and each project's `localPath` points at them, so the project can still be rebuilt offline without `--auto-extract`. Use `--auto-extract` to build on the current game version instead.
+- Mods without modified StringTable assets are reported and skipped. A mod that fails (extraction, detection, conversion) is reported and the run continues with the next one.
+- Output naming: the `_9999999_P` load-priority suffix is stripped from project file names (`MyMod_9999999_P.utoc` → `MyMod.rstp`).
+- `--merge` extracts every mod into one tree in a single pass (much faster for large mod folders), but if two mods ship the same asset path, the last one extracted wins.
+
+---
+
+### 3. `apply_project`
 
 Apply a `.rstp` project to create modded uasset files.
 
@@ -88,12 +144,12 @@ rivals-st-editor.exe apply_project -i mymod.rstp --auto-extract
 **Base Asset Resolution:**
 The command tries to find base assets in this order:
 1. User-provided `-b` path (highest priority)
-2. Local path stored in the `.rstp` project file
-3. Auto-extract from game paks (if `--auto-extract` is used)
+2. Auto-extract from game paks (if `--auto-extract` is used) — this wins over the project's local path, so the result is always built on the current game asset
+3. Local path stored in the `.rstp` project file
 
 ---
 
-### 3. `apply_project_pak`
+### 4. `apply_project_pak`
 
 Apply a `.rstp` project and create an IoStore pak file ready for the game.
 
@@ -138,7 +194,7 @@ The CLI automatically adds `_9999999_P` suffix to mod names if not already prese
 
 ---
 
-### 4. `help`
+### 5. `help`
 
 Display help information.
 
@@ -213,6 +269,30 @@ rivals-st-editor.exe apply_project_pak -i character_names.rstp --auto-extract -o
 # Edit your .rstp project file, then repackage
 rivals-st-editor.exe apply_project_pak -i mymod.rstp --auto-extract -o MyMod_v2
 ```
+
+### Editing a Mod You Only Have as a Pak
+
+```bash
+# Step 1: Turn the installed mod back into a project
+rivals-st-editor.exe mod_to_project -i "C:\Game\Paks\~mods\SomeMod_9999999_P.utoc" -o somemod.rstp
+
+# Step 2: Edit somemod.rstp in the GUI or a text editor
+
+# Step 3: Repackage on top of the current game version
+rivals-st-editor.exe apply_project_pak -i somemod.rstp --auto-extract -o SomeMod_Edited
+```
+
+### Updating Mods After a Game Patch
+
+```bash
+# Rebuild every mod in a folder against the new game version.
+# Each project holds only the lines the mod changed, and --auto-extract
+# applies them on top of the fresh vanilla tables.
+rivals-st-editor.exe mod_to_project -i "C:\Game\Paks\~mods" -o ./projects/
+rivals-st-editor.exe apply_project_pak -i ./projects/SomeMod.rstp --auto-extract -o SomeMod
+```
+
+> Lines are compared with the *current* vanilla table. A line the game update itself changed, but the mod never touched, will differ from the new vanilla and be carried over, reverting the update for that line. Spot-check a few after updating.
 
 ### Testing Changes Before Packaging
 
@@ -295,6 +375,15 @@ The `.rstp` file is a JSON format that stores your StringTable modifications.
 ### "No StringTable export found in JSON"
 - The input file may not be a StringTable asset
 - Verify you're using the correct asset type
+
+### "No StringTable assets found in any of the given mods" (`mod_to_project`)
+- The mods only contain other asset types (meshes, textures, audio, ...)
+- Check the per-mod output: each mod is listed with the classes that were detected
+- Make sure your usmap matches the current game build, otherwise assets can fail to load
+
+### "No .utoc mod containers found in ..." (`mod_to_project`)
+- Only IoStore mods (`.utoc` + `.ucas` [+ `.pak`]) can be extracted
+- Legacy `.pak`-only mods are not supported by `extract_iostore_legacy`
 
 ---
 
